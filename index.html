@@ -287,6 +287,11 @@
   .qm-item-del:hover{ color:var(--accent); }
   .qm-empty{ font-size:11px; color:var(--ink-soft); padding:16px 0; text-align:center; }
   .qm-hint{ font-size:9px; color:var(--ink-soft); padding:0 16px 14px; text-align:center; }
+  .hist-meta{ flex:1; min-width:0; }
+  .hist-time{ font-size:12px; color:var(--ink); }
+  .hist-sum{ font-size:11px; color:var(--ink-soft); margin-top:2px; }
+  .hist-restore{ border:1px solid var(--accent); background:transparent; color:var(--accent); border-radius:8px; padding:4px 10px; font-size:11px; cursor:pointer; flex-shrink:0; }
+  .hist-restore:hover{ background:var(--accent-soft); }
 
   .foot-nav{ display:flex; align-items:center; justify-content:center; gap:14px; margin-top:14px; }
   .nav-arrow{
@@ -433,6 +438,7 @@
   <div class="drawer-panel" id="drawerPanel">
     <button class="backup-btn" id="exportBtn">내보내기</button>
     <button class="backup-btn" id="importBtn">가져오기</button>
+    <button class="backup-btn" id="historyBtn">복구</button>
     <input type="file" id="importFile" accept="application/json" style="display:none">
   </div>
 </div>
@@ -449,6 +455,17 @@
     </div>
     <div class="qm-list" id="qmList"></div>
     <p class="qm-hint dot">문구를 하나도 등록하지 않으면 기본 문구가 표시돼요.</p>
+  </div>
+</div>
+
+<div class="quote-manager-overlay" id="historyOverlay">
+  <div class="quote-manager-panel">
+    <div class="qm-header">
+      <span class="qm-title dot" id="histTitle">이전 버전 복구</span>
+      <button class="qm-close" id="histClose">×</button>
+    </div>
+    <div class="qm-list" id="histList"></div>
+    <p class="qm-hint dot">내용이 크게 줄어들거나 덮어써질 때, 그리고 5분 이상 간격으로 수정할 때 이전 버전이 자동 보관돼요. 되돌려도 지금 내용은 목록에 남아요.</p>
   </div>
 </div>
 
@@ -573,13 +590,102 @@ function emptyWeekData(){
 // and falls back to the browser's own localStorage everywhere else
 // (local file, GitHub Pages, any normal web host). This is what makes
 // saving actually work once you host this outside Claude.
+// ===== 데이터 안전장치 =====
+// 내용을 덮어쓰기 전에 이전 버전을 '보관'해둬서, 어떤 이유로든 내용이 줄어들거나 덮어써져도 되돌릴 수 있게 함
+const HIST_MAX = 30;
+const CLOUD_TIMEOUT_MS = 6000;
+const readState = {};          // key -> 'ok' | 'failed' : 클라우드에서 정상적으로 읽었는지
+let lastSaveLocalOnly = false; // 마지막 저장이 이 기기에만 됐는지
+
+function withTimeout(promise, ms){
+  return new Promise((resolve, reject)=>{
+    const t = setTimeout(()=> reject(new Error('timeout')), ms);
+    promise.then(v=>{ clearTimeout(t); resolve(v); }, e=>{ clearTimeout(t); reject(e); });
+  });
+}
+function weekStats(v){
+  try{
+    const d = typeof v === 'string' ? JSON.parse(v) : v;
+    let tasks = 0, size = 0, memo = 0;
+    d.days.forEach(x=>{
+      (x.tasks||[]).forEach(t=>{ tasks++; size += 20 + (t.text||'').length; });
+      memo += (x.memo||'').length;
+    });
+    const focus = (d.focus||'').length;
+    return {tasks, memo, focus, size: size + memo + focus};
+  }catch(e){ return {tasks:0, memo:0, focus:0, size:0}; }
+}
+function isEmptyWeek(v){ const s = weekStats(v); return s.tasks === 0 && s.memo === 0 && s.focus === 0; }
+
+// 보관 목록이 넘치면 오래된 것부터 지우되, 내용이 가장 많은 버전은 항상 남김
+function pruneKeepingLargest(list){            // list: [{t, v}] 최신순
+  while(list.length > HIST_MAX){
+    let big = 0;
+    list.forEach((e,i)=>{ if(weekStats(e.v).size > weekStats(list[big].v).size) big = i; });
+    let del = list.length - 1;
+    if(del === big) del = list.length - 2;
+    list.splice(del, 1);
+  }
+  return list;
+}
+function localHistGet(key){
+  try{ return JSON.parse(localStorage.getItem('hist:'+key) || '[]'); }catch(e){ return []; }
+}
+function localHistPush(key, value){
+  if(!value || isEmptyWeek(value)) return false;
+  const list = localHistGet(key);
+  if(list.length && list[0].v === value) return false;
+  list.unshift({t: Date.now(), v: value});
+  pruneKeepingLargest(list);
+  try{ localStorage.setItem('hist:'+key, JSON.stringify(list)); return true; }catch(e){ return false; }
+}
+async function cloudHistPush(key, value){
+  if(!(fbDb && getSyncCode())) return;
+  const base = `weeklyDiary/${getSyncCode()}/_history/${key}`;
+  try{
+    await withTimeout(fbDb.ref(`${base}/${Date.now()}`).set(value), CLOUD_TIMEOUT_MS);
+    const snap = await withTimeout(fbDb.ref(base).once('value'), CLOUD_TIMEOUT_MS);
+    const all = snap.val() || {};
+    const list = Object.keys(all).map(k=>({k, t:Number(k), v:all[k]})).sort((a,b)=>b.t-a.t);
+    if(list.length > HIST_MAX){
+      const kept = new Set(pruneKeepingLargest(list.slice()).map(e=>e.k));
+      for(const e of list){ if(!kept.has(e.k)) await withTimeout(fbDb.ref(`${base}/${e.k}`).remove(), CLOUD_TIMEOUT_MS); }
+    }
+  }catch(e){ console.error('클라우드 보관 실패:', e); }
+}
+async function archiveVersion(key, value, useCloud = true){
+  if(!localHistPush(key, value)) return false;
+  try{ localStorage.setItem('histT:'+key, String(Date.now())); }catch(e){}
+  if(useCloud) await cloudHistPush(key, value);
+  return true;
+}
+// 이전 버전을 보관할지: 내용이 30% 이상 줄어드는 덮어쓰기이거나, 마지막 보관 후 5분이 지났을 때
+function shouldSnapshot(key, oldVal, newVal){
+  if(!oldVal || oldVal === newVal || isEmptyWeek(oldVal)) return false;
+  const o = weekStats(oldVal), n = weekStats(newVal || '');
+  const bigDrop = n.size < o.size * 0.7;
+  let last = 0;
+  try{ last = Number(localStorage.getItem('histT:'+key) || 0); }catch(e){}
+  return bigDrop || (Date.now() - last > 5*60*1000);
+}
+
 async function storageGet(key){
+  const isWeek = key.startsWith('week:');
   if(fbDb && getSyncCode()){
     try{
-      const snap = await fbDb.ref(`weeklyDiary/${getSyncCode()}/${key}`).once('value');
+      const snap = await withTimeout(fbDb.ref(`weeklyDiary/${getSyncCode()}/${key}`).once('value'), CLOUD_TIMEOUT_MS);
+      readState[key] = 'ok';
       const val = snap.val();
-      if(val){ try{ localStorage.setItem(key, val); }catch(e){} return val; }
-    }catch(e){}
+      if(val){
+        try{
+          const local = localStorage.getItem(key);
+          // 클라우드 내용으로 이 기기 저장본을 갈아끼우기 전에, 다르면 이 기기 쪽 내용을 보관
+          if(isWeek && local && local !== val && shouldSnapshot(key, local, val)) await archiveVersion(key, local);
+          localStorage.setItem(key, val);
+        }catch(e){}
+        return val;
+      }
+    }catch(e){ readState[key] = 'failed'; }
   }
   if(typeof window.storage !== 'undefined'){
     try{
@@ -590,14 +696,31 @@ async function storageGet(key){
   try{ return localStorage.getItem(key); }catch(e){ return null; }
 }
 async function storageSet(key, value){
+  const isWeek = key.startsWith('week:');
   let ok = false;
+  lastSaveLocalOnly = false;
+  let oldLocal = null;
+  if(isWeek){ try{ oldLocal = localStorage.getItem(key); }catch(e){} }
+  const cloudUsable = !!(fbDb && getSyncCode()) && readState[key] !== 'failed';
+  if(isWeek && shouldSnapshot(key, oldLocal, value)) await archiveVersion(key, oldLocal, cloudUsable);
   if(typeof window.storage !== 'undefined'){
     try{ await window.storage.set(key, value, false); ok = true; }catch(e){}
   } else {
     try{ localStorage.setItem(key, value); ok = true; }catch(e){}
   }
   if(fbDb && getSyncCode()){
-    try{ await fbDb.ref(`weeklyDiary/${getSyncCode()}/${key}`).set(value); ok = true; }catch(e){}
+    // 클라우드 내용을 정상적으로 읽지 못한 상태에서는 클라우드를 덮어쓰지 않음 (이 기기에만 저장)
+    if(isWeek && readState[key] === 'failed'){ lastSaveLocalOnly = true; return ok; }
+    try{
+      const path = `weeklyDiary/${getSyncCode()}/${key}`;
+      if(isWeek){
+        const snap = await withTimeout(fbDb.ref(path).once('value'), CLOUD_TIMEOUT_MS);
+        const oldRemote = snap.val();
+        if(oldRemote && oldRemote !== oldLocal && shouldSnapshot(key, oldRemote, value)) await archiveVersion(key, oldRemote);
+      }
+      await fbDb.ref(path).set(value);
+      ok = true;
+    }catch(e){ lastSaveLocalOnly = true; }
   }
   return ok;
 }
@@ -625,14 +748,15 @@ function scheduleSave(){
   const key = 'week:'+toKey(currentMonday);
   const snapshot = JSON.stringify(weekData);
   saveTimer = setTimeout(async ()=>{
+    saveTimer = null;   // 이미 저장 실행됨 → 이후 페이지 이동 때 같은 내용을 또 쓰지 않도록
     const ok = await storageSet(key, snapshot);
-    note.textContent = ok ? '저장됨' : '저장 실패';
-    if(ok) setTimeout(()=>{ if(note.textContent==='저장됨') note.textContent=''; }, 1000);
+    note.textContent = !ok ? '저장 실패' : (lastSaveLocalOnly ? '이 기기에만 저장됨 (클라우드 연결 확인)' : '저장됨');
+    if(ok && !lastSaveLocalOnly) setTimeout(()=>{ if(note.textContent==='저장됨') note.textContent=''; }, 1000);
   }, 300);
 }
 
 async function flushPendingSave(){
-  if(saveTimer){
+  if(saveTimer && weekData){
     clearTimeout(saveTimer);
     saveTimer = null;
     // force an immediate save of whatever is currently in memory, using the
@@ -1155,7 +1279,7 @@ async function collectAllWeekData(){
     try{
       const snap = await fbDb.ref(`weeklyDiary/${getSyncCode()}`).once('value');
       const val = snap.val() || {};
-      Object.keys(val).forEach(k=>{ entries[k] = val[k]; });
+      Object.keys(val).filter(k=>k !== '_history').forEach(k=>{ entries[k] = val[k]; });
       return entries;
     }catch(e){}
   }
@@ -1231,18 +1355,105 @@ document.getElementById('importFile').addEventListener('change', async (e)=>{
   e.target.value = '';
 });
 
-async function pushAllLocalDataToFirebase(){
-  if(!(fbDb && getSyncCode())) return;
+// 동기화 연결 시: 클라우드에 이미 있는 내용은 절대 덮어쓰지 않음.
+// - 클라우드에 없는 주 → 이 기기 내용을 올림
+// - 클라우드에도 있고 내용이 다른 주 → 클라우드 내용을 따르고, 이 기기 쪽 내용은 지우지 않고 '복구' 목록에 보관
+async function connectMergeLocalToCloud(){
+  const result = {pushed:0, cloudKept:0};
+  if(!(fbDb && getSyncCode())) return result;
+  const keys = [];
   try{
     for(let i=0;i<localStorage.length;i++){
       const k = localStorage.key(i);
-      if(k && k.startsWith('week:')){
-        const v = localStorage.getItem(k);
-        if(v) await fbDb.ref(`weeklyDiary/${getSyncCode()}/${k}`).set(v);
-      }
+      if(k && k.startsWith('week:')) keys.push(k);
     }
-  }catch(e){ console.error('클라우드 업로드 실패:', e); }
+  }catch(e){}
+  for(const k of keys){
+    try{
+      const local = localStorage.getItem(k);
+      if(!local || isEmptyWeek(local)) continue;
+      const path = `weeklyDiary/${getSyncCode()}/${k}`;
+      const snap = await withTimeout(fbDb.ref(path).once('value'), CLOUD_TIMEOUT_MS);
+      const remote = snap.val();
+      if(!remote || isEmptyWeek(remote)){
+        await fbDb.ref(path).set(local);
+        result.pushed++;
+      } else if(remote !== local){
+        await archiveVersion(k, local);
+        try{ localStorage.setItem(k, remote); }catch(e){}
+        result.cloudKept++;
+      }
+    }catch(e){ console.error('동기화 병합 실패:', k, e); }
+  }
+  return result;
 }
+
+// ==== 이전 버전 복구 ====
+function fmtTime(t){
+  const d = new Date(t), p = n=>String(n).padStart(2,'0');
+  return `${p(d.getMonth()+1)}.${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+async function collectHistory(key){
+  const items = localHistGet(key).map(e=>({t:e.t, v:e.v}));
+  if(fbDb && getSyncCode()){
+    try{
+      const snap = await withTimeout(fbDb.ref(`weeklyDiary/${getSyncCode()}/_history/${key}`).once('value'), CLOUD_TIMEOUT_MS);
+      const all = snap.val() || {};
+      Object.keys(all).forEach(k=> items.push({t:Number(k), v:all[k]}));
+    }catch(e){}
+  }
+  items.sort((a,b)=>b.t-a.t);
+  const seen = new Set();
+  return items.filter(it=>{ if(seen.has(it.v)) return false; seen.add(it.v); return true; });
+}
+async function restoreVersion(key, v){
+  if(!confirm('이 버전으로 되돌릴까요?\n(지금 내용도 목록에 보관돼서 다시 돌아올 수 있어요)')) return;
+  clearTimeout(saveTimer); saveTimer = null;       // 대기 중이던 예전 저장이 복구본을 덮지 않도록
+  await archiveVersion(key, JSON.stringify(weekData));
+  const parsed = JSON.parse(v);
+  if(!parsed.days) return;
+  parsed.days.forEach(d=>{ if(!d.tasks) d.tasks=[]; if(d.memo===undefined) d.memo=''; });
+  weekData = parsed;
+  await storageSet(key, v);
+  document.getElementById('focusInput').value = weekData.focus || '';
+  renderLeftPage();
+  renderDaysGrid();
+  document.getElementById('historyOverlay').classList.remove('open');
+}
+async function openHistory(){
+  const key = 'week:'+toKey(currentMonday);
+  const overlay = document.getElementById('historyOverlay');
+  const list = document.getElementById('histList');
+  document.getElementById('histTitle').textContent = `이전 버전 · ${currentMonday.getMonth()+1}.${currentMonday.getDate()} 주`;
+  list.innerHTML = '<div class="qm-empty">불러오는 중…</div>';
+  overlay.classList.add('open');
+  const items = await collectHistory(key);
+  list.innerHTML = '';
+  if(!items.length){
+    list.innerHTML = '<div class="qm-empty">이 주에는 아직 보관된 이전 버전이 없어요</div>';
+    return;
+  }
+  items.forEach(it=>{
+    const st = weekStats(it.v);
+    const row = document.createElement('div');
+    row.className = 'qm-item';
+    const meta = document.createElement('div');
+    meta.className = 'hist-meta';
+    const t = document.createElement('div'); t.className = 'hist-time'; t.textContent = fmtTime(it.t);
+    const sm = document.createElement('div'); sm.className = 'hist-sum'; sm.textContent = `일정 ${st.tasks}개 · 메모 ${st.memo}자`;
+    meta.appendChild(t); meta.appendChild(sm);
+    const btn = document.createElement('button');
+    btn.className = 'hist-restore'; btn.textContent = '되돌리기';
+    btn.addEventListener('click', ()=> restoreVersion(key, it.v));
+    row.appendChild(meta); row.appendChild(btn);
+    list.appendChild(row);
+  });
+}
+document.getElementById('historyBtn').addEventListener('click', openHistory);
+document.getElementById('histClose').addEventListener('click', ()=> document.getElementById('historyOverlay').classList.remove('open'));
+document.getElementById('historyOverlay').addEventListener('click', (e)=>{
+  if(e.target.id === 'historyOverlay') document.getElementById('historyOverlay').classList.remove('open');
+});
 
 document.getElementById('syncBtn').addEventListener('click', async ()=>{
   if(!fbDb){
@@ -1256,11 +1467,12 @@ document.getElementById('syncBtn').addEventListener('click', async ()=>{
   if(!code) return;
   setSyncCode(code);
   updateSyncStatus();
-  // 이 브라우저에 이미 있던 일정을 클라우드로 먼저 올려서,
-  // 다른 기기에서 같은 코드를 입력했을 때 바로 보이게 함
-  await pushAllLocalDataToFirebase();
+  const r = await connectMergeLocalToCloud();
   await goToWeek(currentMonday);
-  alert('동기화 연결 완료! 이 기기의 기존 일정을 클라우드에 올렸어요.\n다른 기기에서도 같은 코드를 입력하면 바로 보일 거예요.');
+  let msg = '동기화 연결 완료!';
+  if(r.pushed) msg += `\n- 이 기기에만 있던 ${r.pushed}주를 클라우드에 올렸어요.`;
+  if(r.cloudKept) msg += `\n- ${r.cloudKept}주는 클라우드에 이미 다른 내용이 있어서 클라우드 내용을 그대로 썼어요. 이 기기에 있던 내용은 지우지 않고 '복구' 목록에 보관했어요.`;
+  alert(msg);
 });
 
 // ==== 다크 모드 / 컬러 테마 ====
